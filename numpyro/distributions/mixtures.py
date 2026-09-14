@@ -17,6 +17,17 @@ from numpyro.distributions.util import validate_sample
 from numpyro.util import is_prng_key
 
 
+def _promote_mixing_batch_ndims(mixing_distribution, batch_shape):
+    # Align batch ranks before vmap can insert a leading axis. This preserves
+    # broadcasting without materializing copies of shared mixing probabilities.
+    padding = (1,) * (len(batch_shape) - len(mixing_distribution.batch_shape))
+    if not padding:
+        return mixing_distribution
+    return jax.tree.map(
+        lambda x: jnp.reshape(x, padding + jnp.shape(x)), mixing_distribution
+    )
+
+
 def Mixture(
     mixing_distribution: Union[CategoricalProbs, CategoricalLogits],
     component_distributions: Union[list[Distribution], Distribution],
@@ -219,6 +230,17 @@ class MixtureSameFamily(_MixtureBase):
     pytree_data_fields = ("_mixing_distribution", "_component_distribution")
     pytree_aux_fields = ("_mixture_size",)
 
+    @property
+    def batch_shape(self):
+        return lax.broadcast_shapes(
+            self.mixing_distribution.batch_shape,
+            self.component_distribution.batch_shape[:-1],
+        )
+
+    @property
+    def event_shape(self):
+        return self.component_distribution.event_shape
+
     def __init__(
         self,
         mixing_distribution: Union[CategoricalProbs, CategoricalLogits],
@@ -252,6 +274,12 @@ class MixtureSameFamily(_MixtureBase):
         batch_shape = lax.broadcast_shapes(
             mixing_distribution.batch_shape,
             component_distribution.batch_shape[:-1],  # Without probabilities
+        )
+        self._mixing_distribution = _promote_mixing_batch_ndims(
+            mixing_distribution, batch_shape
+        )
+        self._component_distribution = component_distribution.expand(
+            batch_shape + (mixture_size,)
         )
         super().__init__(
             batch_shape=batch_shape,
@@ -364,6 +392,17 @@ class MixtureGeneral(_MixtureBase):
     )
     pytree_aux_fields = ("_mixture_size",)
 
+    @property
+    def batch_shape(self):
+        return lax.broadcast_shapes(
+            self.mixing_distribution.batch_shape,
+            *(d.batch_shape for d in self.component_distributions),
+        )
+
+    @property
+    def event_shape(self):
+        return self.component_distributions[0].event_shape
+
     def __init__(
         self,
         mixing_distribution: Union[CategoricalProbs, CategoricalLogits],
@@ -423,6 +462,13 @@ class MixtureGeneral(_MixtureBase):
                 raise ValueError(
                     "All component distributions must have the same event shape"
                 )
+
+        self._mixing_distribution = _promote_mixing_batch_ndims(
+            mixing_distribution, batch_shape
+        )
+        self._component_distributions = [
+            d.expand(batch_shape) for d in component_distributions
+        ]
 
         super().__init__(
             batch_shape=batch_shape,

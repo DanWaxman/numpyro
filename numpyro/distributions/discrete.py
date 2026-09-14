@@ -1182,6 +1182,10 @@ class MultinomialProbs(Distribution):
     pytree_data_fields = ("probs",)
     pytree_aux_fields = ("total_count", "total_count_max")
 
+    @property
+    def event_shape(self):
+        return jnp.shape(self.probs)[-1:]
+
     def __init__(
         self,
         probs: ArrayLike,
@@ -1256,6 +1260,10 @@ class MultinomialLogits(Distribution):
     }
     pytree_data_fields = ("logits",)
     pytree_aux_fields = ("total_count", "total_count_max")
+
+    @property
+    def event_shape(self):
+        return jnp.shape(self.logits)[-1:]
 
     def __init__(
         self,

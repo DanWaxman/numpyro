@@ -267,6 +267,10 @@ class DirichletMultinomial(Distribution):
     pytree_data_fields = ("concentration", "_dirichlet")
     pytree_aux_fields = ("total_count", "total_count_max")
 
+    @property
+    def event_shape(self):
+        return jnp.shape(self.concentration)[-1:]
+
     def __init__(
         self,
         concentration: ArrayLike,

@@ -505,6 +505,10 @@ class Dirichlet(Distribution):
     reparametrized_params = ["concentration"]
     support = constraints.simplex
 
+    @property
+    def event_shape(self):
+        return jnp.shape(self.concentration)[-1:]
+
     def __init__(
         self,
         concentration: ArrayLike,
@@ -639,6 +643,14 @@ class EulerMaruyama(Distribution):
     pytree_data_fields = ("t", "init_dist")
     pytree_aux_fields = ("sde_fn",)
 
+    @property
+    def batch_shape(self):
+        return lax.broadcast_shapes(jnp.shape(self.t)[:-1], self.init_dist.batch_shape)
+
+    @property
+    def event_shape(self):
+        return jnp.shape(self.t)[-1:] + self.init_dist.event_shape
+
     def __init__(
         self,
         t: ArrayLike,
@@ -657,6 +669,8 @@ class EulerMaruyama(Distribution):
         batch_shape_t = jnp.shape(t)[:-1]
         batch_shape = lax.broadcast_shapes(batch_shape_t, init_dist.batch_shape)
         event_shape = (jnp.shape(t)[-1],) + init_dist.event_shape
+        self.t = promote_shapes(t, shape=batch_shape + jnp.shape(t)[-1:])[0]
+        self.init_dist = init_dist.expand(batch_shape)
 
         super(EulerMaruyama, self).__init__(
             batch_shape, event_shape, validate_args=validate_args
@@ -1218,6 +1232,10 @@ class GaussianRandomWalk(Distribution):
     support = constraints.real_vector
     reparametrized_params = ["scale"]
     pytree_aux_fields = ("num_steps",)
+
+    @property
+    def event_shape(self):
+        return (self.num_steps,)
 
     def __init__(
         self,
@@ -2099,6 +2117,10 @@ class LKJCholesky(Distribution):
     pytree_data_fields = ("_beta", "concentration")
     pytree_aux_fields = ("dimension", "sample_method")
 
+    @property
+    def event_shape(self):
+        return (self.dimension, self.dimension)
+
     def __init__(
         self,
         dimension: int,
@@ -2601,7 +2623,7 @@ class MatrixNormal(Distribution):
     """
 
     arg_constraints = {
-        "loc": constraints.real_vector,
+        "loc": constraints.real_matrix,
         "scale_tril_row": constraints.lower_cholesky,
         "scale_tril_column": constraints.lower_cholesky,
     }
@@ -2611,6 +2633,10 @@ class MatrixNormal(Distribution):
         "scale_tril_row",
         "scale_tril_column",
     ]
+
+    @property
+    def event_shape(self):
+        return jnp.shape(self.loc)[-2:]
 
     def __init__(
         self,
@@ -2739,6 +2765,10 @@ class MultivariateNormal(Distribution):
         "precision_matrix",
         "scale_tril",
     ]
+
+    @property
+    def event_shape(self):
+        return jnp.shape(self.scale_tril)[-1:]
 
     def __init__(
         self,
@@ -2887,6 +2917,10 @@ class CAR(Distribution):
         "adj_matrix",
     ]
     pytree_aux_fields = ("is_sparse", "adj_matrix")
+
+    @property
+    def event_shape(self):
+        return self.adj_matrix.shape[-1:]
 
     def __init__(
         self,
@@ -3073,6 +3107,10 @@ class MultivariateStudentT(Distribution):
     reparametrized_params = ["df", "loc", "scale_tril"]
     pytree_data_fields = ("df", "loc", "scale_tril", "_chi2")
 
+    @property
+    def event_shape(self):
+        return jnp.shape(self.scale_tril)[-1:]
+
     def __init__(
         self,
         df: ArrayLike,
@@ -3223,6 +3261,10 @@ class LowRankMultivariateNormal(Distribution):
     support = constraints.real_vector
     reparametrized_params = ["loc", "cov_factor", "cov_diag"]
     pytree_data_fields = ("loc", "cov_factor", "cov_diag", "_capacitance_tril")
+
+    @property
+    def event_shape(self):
+        return jnp.shape(self.loc)[-1:]
 
     def __init__(
         self,
@@ -4339,6 +4381,10 @@ class WishartCholesky(Distribution):
         "scale_tril",
     ]
 
+    @property
+    def event_shape(self):
+        return jnp.shape(self.scale_tril)[-2:]
+
     def __init__(
         self,
         concentration: ArrayLike,
@@ -4639,6 +4685,10 @@ class InverseWishartCholesky(Distribution):
         "rate_matrix",
         "scale_tril",
     ]
+
+    @property
+    def event_shape(self):
+        return jnp.shape(self.scale_tril)[-2:]
 
     def __init__(
         self,

@@ -3793,6 +3793,30 @@ def test_special_dist_pytree(method, arg):
     lax.map(f, np.ones(3))
 
 
+@pytest.mark.parametrize(
+    "jax_dist, sp_dist, params", CONTINUOUS + DISCRETE + DIRECTIONAL
+)
+def test_mapped_dist_shape_contract(jax_dist, sp_dist, params):
+    if jax_dist is _ImproperWrapper:
+        pytest.skip("ImproperUniform has no sampler")
+    d = jax_dist(*params)
+    if not jax.tree.leaves(d):
+        pytest.skip("A parameter-free PyTree cannot record a mapped axis")
+    mapped = jax.vmap(lambda _: jax_dist(*params))(jnp.arange(3))
+    assert mapped.batch_shape == (3,) + d.batch_shape
+    assert mapped.event_shape == d.event_shape
+    sample = jax.eval_shape(lambda d, key: d.sample(key, (4,)), mapped, random.key(0))
+    # Interval censoring accepts interval events but samples scalar observations.
+    sample_event_shape = (
+        () if isinstance(d, dist.IntervalCensoredDistribution) else d.event_shape
+    )
+    assert sample.shape == (4, 3) + d.batch_shape + sample_event_shape
+    if isinstance(d, dist.IntervalCensoredDistribution):
+        sample = jax.ShapeDtypeStruct(sample.shape + (2,), sample.dtype)
+    log_prob = jax.eval_shape(mapped.log_prob, sample)
+    assert log_prob.shape == (4, 3) + d.batch_shape
+
+
 def test_expand_no_unnecessary_batch_shape_expansion():
     # ExpandedDistribution can mutate the `batch_shape` of
     # its base distribution in order to make ExpandedDistribution
@@ -4178,27 +4202,27 @@ def test_vmap_validate_args():
 def test_promote_batch_shape_shares_data_and_preserves_input():
     loc = jnp.zeros((2, 3))
     d = jax.vmap(lambda loc: dist.Normal(loc, 1.0))(loc)
-    assert d.batch_shape == (3,)
+    assert d.batch_shape == (2, 3)
 
     promoted = promote_batch_shape(d)
     assert promoted.batch_shape == (2, 3)
     # parameter arrays are shared, not copied
     assert promoted.loc is d.loc
     # the input distribution is not mutated
-    assert d.batch_shape == (3,)
+    assert d.batch_shape == (2, 3)
 
 
 def test_promote_batch_shape_expanded_preserves_input():
     loc = jnp.zeros((2, 3))
     d = jax.vmap(lambda loc: dist.Normal(loc, 1.0).expand((4, 3)))(loc)
-    assert d.batch_shape == (4, 3)
+    assert d.batch_shape == (2, 4, 3)
 
     promoted = promote_batch_shape(d)
     assert promoted.batch_shape == (2, 4, 3)
     assert promoted.log_prob(jnp.zeros((2, 4, 3))).shape == (2, 4, 3)
     # the input distribution and its base distribution are not mutated
-    assert d.batch_shape == (4, 3)
-    assert d.base_dist.batch_shape == (3,)
+    assert d.batch_shape == (2, 4, 3)
+    assert d.base_dist.batch_shape == (2, 3)
 
 
 def test_explicit_validate_args():

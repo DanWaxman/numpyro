@@ -1,6 +1,50 @@
 Distributions
 =============
 
+JAX transformations
+-------------------
+
+Distributions are PyTrees. Their parameter-derived shapes follow the current
+parameter arrays, including when :func:`jax.vmap` or :func:`jax.lax.scan` adds
+batch dimensions::
+
+    import jax
+    import jax.numpy as jnp
+    import numpyro.distributions as dist
+
+    def make_normal(loc):
+        return dist.Normal(loc, jnp.ones_like(loc))
+
+    normals = jax.vmap(make_normal)(jnp.zeros((3, 2)))
+    assert normals.batch_shape == (3, 2)
+    assert normals.mean.shape == (3, 2)
+    assert normals.sample(jax.random.key(0), (5,)).shape == (5, 3, 2)
+
+Shape inference is deferred until a shape or distribution operation is needed.
+PyTree reconstruction does not validate or broadcast parameters. Structured
+``in_axes`` and ``out_axes`` may therefore describe intermediate containers whose
+parameters do not form a broadcastable distribution. Such containers can be
+consumed by a matching ``vmap``; direct distribution operations require parameters
+in the usual layout, with batch axes preceding each parameter's event axes.
+In particular, inserting mapped axes among event axes does not automatically
+convert them to distribution batch axes.
+
+Shapes explicitly declared by the caller, such as an ``ImproperUniform`` event
+shape, still need static metadata. ``ExpandedDistribution`` retains the expansion
+sizes and interprets additional leading parameter axes as new batch dimensions.
+It preserves shared parameters and reorders samples and log probabilities to
+place those new dimensions before the declared expansion dimensions.
+As with any PyTree, ``in_axes`` selects axes of array leaves. An implicit
+expansion dimension has no corresponding parameter axis, so ``in_axes`` alone
+cannot slice that dimension.
+
+Custom distributions infer batch dimensions from ``arg_constraints`` by default.
+The constraint's ``event_dim`` describes the trailing non-batch axes of that
+parameter. Classes with different rules should override ``batch_shape`` and, if
+appropriate, ``event_shape``. Explicit shape information that cannot be derived
+from parameters should be stored in subclass-specific ``pytree_aux_fields``.
+Shape properties must not be evaluated from ``tree_flatten`` or ``tree_unflatten``.
+
 Base Distribution
 -----------------
 

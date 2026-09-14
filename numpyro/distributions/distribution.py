@@ -206,6 +206,17 @@ class Distribution(metaclass=DistributionMeta):
                 all_pytree_aux_fields += base.__dict__.get("pytree_aux_fields", ())
         # remove duplicates
         all_pytree_aux_fields = tuple(set(all_pytree_aux_fields))
+        # Parameter-derived shapes must follow the leaves through JAX transforms.
+        # Keep declared shapes for parameter-free/custom distributions, and let
+        # subclasses with shape properties omit their corresponding cache.
+        if cls.arg_constraints or cls.batch_shape is not Distribution.batch_shape:
+            all_pytree_aux_fields = tuple(
+                name for name in all_pytree_aux_fields if name != "_batch_shape"
+            )
+        if cls.event_shape is not Distribution.event_shape:
+            all_pytree_aux_fields = tuple(
+                name for name in all_pytree_aux_fields if name != "_event_shape"
+            )
         return all_pytree_aux_fields
 
     def tree_flatten(self) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
@@ -246,15 +257,9 @@ class Distribution(metaclass=DistributionMeta):
             if v is not None or not isinstance(getattr(cls, k, None), lazy_property):
                 setattr(d, k, v)
 
-        # disable args validation during `tree_unflatten` it is called by jax with
-        # placeholder attributes that would make validation fail
-        d._validate_args = False
-        Distribution.__init__(
-            d,
-            pytree_aux_fields_dict["_batch_shape"],
-            pytree_aux_fields_dict["_event_shape"],
-        )
-        d._validate_args = pytree_aux_fields_dict["_validate_args"]
+        # JAX also reconstructs placeholders and axis specifications. Do not run
+        # constructors, validation, or shape inference here: different leaves can
+        # temporarily have incompatible batch shapes under a structured vmap.
         return d
 
     @staticmethod
@@ -320,7 +325,19 @@ class Distribution(metaclass=DistributionMeta):
         :return: batch shape of the distribution.
         :rtype: tuple[int, ...]
         """
-        return self._batch_shape
+        if not self.arg_constraints:
+            return self._batch_shape
+        batch_shapes = []
+        base_dist = self.__dict__.get("base_dist")
+        if isinstance(base_dist, Distribution):
+            batch_shapes.append(base_dist.batch_shape)
+        for name, value in self.get_args().items():
+            if value is None:
+                continue
+            event_dim = self.arg_constraints[name].event_dim
+            shape = jnp.shape(value)
+            batch_shapes.append(shape[: max(0, len(shape) - event_dim)])
+        return lax.broadcast_shapes(*batch_shapes) if batch_shapes else ()
 
     @property
     def event_shape(self) -> tuple[int, ...]:
@@ -677,6 +694,7 @@ class ExpandedDistribution(Distribution):
     pytree_aux_fields = (
         "_expanded_sizes",
         "_interstitial_sizes",
+        "_base_batch_ndims",
         "has_enumerate_support",
     )
     base_dist: Distribution
@@ -689,8 +707,10 @@ class ExpandedDistribution(Distribution):
             batch_shape, _, _ = self._broadcast_shape(
                 base_dist.batch_shape, batch_shape
             )
-            actual_base_dist = base_dist.base_dist
+            if base_dist._mapped_batch_ndims == 0:
+                actual_base_dist = base_dist.base_dist
         self.base_dist = actual_base_dist
+        self._base_batch_ndims = len(actual_base_dist.batch_shape)
 
         # adjust batch shape
         # Do basic validation. e.g. we should not "unexpand" distributions even if that is possible.
@@ -705,6 +725,54 @@ class ExpandedDistribution(Distribution):
         self._interstitial_sizes = interstitial_sizes
         self.has_enumerate_support = bool(actual_base_dist.has_enumerate_support)
         super().__init__(new_shape, actual_base_dist.event_shape)
+
+    @property
+    def _mapped_batch_ndims(self) -> int:
+        return max(0, len(self.base_dist.batch_shape) - self._base_batch_ndims)
+
+    @property
+    def _sampling_batch_shape(self) -> tuple[int, ...]:
+        # Expansion sizes describe declared axes, not the shape of the leaves.
+        # Keep these axes separate from leading axes added by vmap/scan.
+        shape = list(self.base_dist.batch_shape)
+        for dim, size in self._interstitial_sizes.items():
+            if -dim > len(shape):
+                raise ValueError("Cannot remove an expanded batch dimension with vmap.")
+            if shape[dim] != 1:
+                raise ValueError(
+                    "Expanded batch dimensions must have size 1 in the base distribution."
+                )
+            shape[dim] = size
+        return tuple(self._expanded_sizes.values()) + tuple(shape)
+
+    @property
+    def batch_shape(self) -> tuple[int, ...]:
+        shape = self._sampling_batch_shape
+        n, m = len(self._expanded_sizes), self._mapped_batch_ndims
+        return shape[n : n + m] + shape[:n] + shape[n + m :]
+
+    @property
+    def event_shape(self) -> tuple[int, ...]:
+        return self.base_dist.event_shape
+
+    def _move_expanded_axes(
+        self, value: ArrayLike, sample_ndims: int, *, to_front: bool = False
+    ) -> ArrayLike:
+        n, m = len(self._expanded_sizes), self._mapped_batch_ndims
+        if not n or not m:
+            return value
+        front = tuple(range(sample_ndims, sample_ndims + n))
+        back = tuple(range(sample_ndims + m, sample_ndims + m + n))
+        return jnp.moveaxis(
+            value, back if to_front else front, front if to_front else back
+        )
+
+    def _expand_moment(self, value: ArrayLike, event_dim: int = 0) -> Array:
+        shape = jnp.shape(value)
+        m, n = self._mapped_batch_ndims, len(self._expanded_sizes)
+        if m and n:
+            value = jnp.reshape(value, shape[:m] + (1,) * n + shape[m:])
+        return jnp.broadcast_to(value, self.batch_shape + self.event_shape[:event_dim])
 
     @staticmethod
     def _broadcast_shape(
@@ -754,8 +822,10 @@ class ExpandedDistribution(Distribution):
         # shape = sample_shape + expanded_sizes + interstitial_sizes + base_dist.shape()
         samples, intermediates = sample_fn(key, sample_shape + batch_shape)
         if not interstitial_sizes:
-            return samples, intermediates
-
+            return jax.tree.map(
+                lambda x: self._move_expanded_axes(x, len(sample_shape)),
+                (samples, intermediates),
+            )
         interstitial_dims = tuple(self._interstitial_sizes.keys())
         event_dim = len(self.event_shape)
         batch_ndims = jnp.ndim(samples) - event_dim
@@ -777,7 +847,8 @@ class ExpandedDistribution(Distribution):
             """
             x = jnp.transpose(x, permutation + list(range(batch_ndims, jnp.ndim(x))))
             event_shape = jnp.shape(x)[batch_ndims:]
-            return x.reshape(sample_shape + self.batch_shape + event_shape)
+            x = x.reshape(sample_shape + self._sampling_batch_shape + event_shape)
+            return self._move_expanded_axes(x, len(sample_shape))
 
         intermediates = jax.tree.map(reshape_sample, intermediates)
         samples = reshape_sample(samples)
@@ -795,7 +866,21 @@ class ExpandedDistribution(Distribution):
     @property
     def support(self) -> constraints.Constraint:
         assert self.base_dist.support is not None
-        return self.base_dist.support
+        support = self.base_dist.support
+        m, n = self._mapped_batch_ndims, len(self._expanded_sizes)
+        if not m or not n:
+            return support
+
+        def expand_bound(value: ArrayLike) -> ArrayLike:
+            shape = jnp.shape(value)
+            if not shape:
+                return value
+            event_shape = shape[-support.event_dim :] if support.event_dim else ()
+            value = jnp.broadcast_to(value, self.base_dist.batch_shape + event_shape)
+            shape = jnp.shape(value)
+            return jnp.reshape(value, shape[:m] + (1,) * n + shape[m:])
+
+        return jax.tree.map(expand_bound, support)
 
     def sample_with_intermediates(
         self, key: Optional[jax.Array], sample_shape: tuple[int, ...] = ()
@@ -814,10 +899,20 @@ class ExpandedDistribution(Distribution):
             self.batch_shape,
             jnp.shape(value)[: max(jnp.ndim(value) - self.event_dim, 0)],
         )
+        sample_ndims = len(shape) - len(self.batch_shape)
+        if self._mapped_batch_ndims and self._expanded_sizes:
+            value = jnp.broadcast_to(value, shape + self.event_shape)
+            value = self._move_expanded_axes(value, sample_ndims, to_front=True)
+            if intermediates is not None:
+                intermediates = jax.tree.map(
+                    lambda x: self._move_expanded_axes(x, sample_ndims, to_front=True),
+                    intermediates,
+                )
         if intermediates is None:
             log_prob = self.base_dist.log_prob(value)
         else:
             log_prob = self.base_dist.log_prob(value, intermediates)
+        log_prob = self._move_expanded_axes(log_prob, sample_ndims)
         return jnp.broadcast_to(log_prob, shape)
 
     def enumerate_support(self, expand: bool = True) -> Array:
@@ -832,18 +927,37 @@ class ExpandedDistribution(Distribution):
 
     @property
     def mean(self) -> Array:
-        return jnp.broadcast_to(
-            self.base_dist.mean, self.batch_shape + self.event_shape
-        )
+        return self._expand_moment(self.base_dist.mean, self.event_dim)
 
     @property
     def variance(self) -> Array:
-        return jnp.broadcast_to(
-            self.base_dist.variance, self.batch_shape + self.event_shape
-        )
+        return self._expand_moment(self.base_dist.variance, self.event_dim)
 
     def entropy(self) -> Array:
-        return jnp.broadcast_to(self.base_dist.entropy(), self.batch_shape)
+        return self._expand_moment(self.base_dist.entropy())
+
+    def cdf(self, value: ArrayLike) -> Array:
+        shape = lax.broadcast_shapes(
+            self.batch_shape,
+            jnp.shape(value)[: max(jnp.ndim(value) - self.event_dim, 0)],
+        )
+        sample_ndims = len(shape) - len(self.batch_shape)
+        if self._mapped_batch_ndims and self._expanded_sizes:
+            value = jnp.broadcast_to(value, shape + self.event_shape)
+            value = self._move_expanded_axes(value, sample_ndims, to_front=True)
+        result = self.base_dist.cdf(value)
+        return jnp.broadcast_to(self._move_expanded_axes(result, sample_ndims), shape)
+
+    def icdf(self, q: ArrayLike) -> Array:
+        shape = lax.broadcast_shapes(self.batch_shape, jnp.shape(q))
+        sample_ndims = len(shape) - len(self.batch_shape)
+        if self._mapped_batch_ndims and self._expanded_sizes:
+            q = jnp.broadcast_to(q, shape)
+            q = self._move_expanded_axes(q, sample_ndims, to_front=True)
+        result = self.base_dist.icdf(q)
+        return jnp.broadcast_to(
+            self._move_expanded_axes(result, sample_ndims), shape + self.event_shape
+        )
 
 
 class ImproperUniform(Distribution):
@@ -956,6 +1070,18 @@ class Independent(Distribution):
     pytree_aux_fields = ("reinterpreted_batch_ndims", "has_enumerate_support")
     base_dist: Distribution
 
+    @property
+    def batch_shape(self) -> tuple[int, ...]:
+        n = self.reinterpreted_batch_ndims
+        return self.base_dist.batch_shape[:-n] if n else self.base_dist.batch_shape
+
+    @property
+    def event_shape(self) -> tuple[int, ...]:
+        n = self.reinterpreted_batch_ndims
+        return (
+            self.base_dist.batch_shape[-n:] if n else ()
+        ) + self.base_dist.event_shape
+
     def __init__(
         self,
         base_dist: Distribution,
@@ -1058,6 +1184,14 @@ class MaskedDistribution(Distribution):
     pytree_data_fields = ("base_dist", "_mask")
     pytree_aux_fields = ("_mask", "has_enumerate_support")
     base_dist: Distribution
+
+    @property
+    def batch_shape(self) -> tuple[int, ...]:
+        return lax.broadcast_shapes(self.base_dist.batch_shape, jnp.shape(self._mask))
+
+    @property
+    def event_shape(self) -> tuple[int, ...]:
+        return self.base_dist.event_shape
 
     def __init__(self, base_dist: Distribution, mask: Union[bool, Array]):
         self._mask: Union[bool, Array]
@@ -1175,6 +1309,23 @@ class TransformedDistribution(Distribution):
     pytree_data_fields = ("base_dist", "transforms")
     base_dist: Distribution
 
+    def _infer_transformed_shapes(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        transform = ComposeTransform(self.transforms)
+        shape = transform.forward_shape(self.base_dist.shape())
+        event_dim = transform.codomain.event_dim + max(
+            self.base_dist.event_dim - transform.domain.event_dim, 0
+        )
+        cut = len(shape) - event_dim
+        return shape[:cut], shape[cut:]
+
+    @property
+    def batch_shape(self) -> tuple[int, ...]:
+        return self._infer_transformed_shapes()[0]
+
+    @property
+    def event_shape(self) -> tuple[int, ...]:
+        return self._infer_transformed_shapes()[1]
+
     def __init__(
         self,
         base_distribution: Distribution,
@@ -1225,6 +1376,16 @@ class TransformedDistribution(Distribution):
         if reinterpreted_batch_ndims > 0:
             base_dist = base_dist.to_event(reinterpreted_batch_ndims)
         self.base_dist = base_dist
+
+        # Align broadcastable transform parameters before mapped axes can be
+        # prepended. This adds singleton axes, without copying broadcast values.
+        transform_shape = base_dist.shape()
+        aligned_transforms = []
+        for part in self.transforms:
+            part = part._with_shape(transform_shape)
+            aligned_transforms.append(part)
+            transform_shape = part.forward_shape(transform_shape)
+        self.transforms = aligned_transforms
 
         # Compute shapes.
         event_dim = transform.codomain.event_dim + max(
@@ -1366,6 +1527,20 @@ class Delta(Distribution):
         "log_density": constraints.real,
     }
     reparametrized_params = ["v", "log_density"]
+    pytree_aux_fields = ("_event_dim",)
+
+    @property
+    def batch_shape(self) -> tuple[int, ...]:
+        shape = jnp.shape(self.v)
+        return shape[: len(shape) - self.event_dim]
+
+    @property
+    def event_dim(self) -> int:
+        return self._event_dim
+
+    @property
+    def event_shape(self) -> tuple[int, ...]:
+        return jnp.shape(self.v)[-self._event_dim :] if self._event_dim else ()
 
     def __init__(
         self,
@@ -1385,6 +1560,7 @@ class Delta(Distribution):
         batch_shape = jnp.shape(v)[:batch_dim]
         event_shape = jnp.shape(v)[batch_dim:]
         self.v = v
+        self._event_dim = event_dim
         # NB: following Pyro implementation, log_density should be broadcasted to batch_shape
         self.log_density = promote_shapes(log_density, shape=batch_shape)[0]
         super(Delta, self).__init__(
@@ -1432,6 +1608,10 @@ class Unit(Distribution):
 
     arg_constraints = {"log_factor": constraints.real}
     support = constraints.real
+
+    @property
+    def event_shape(self) -> tuple[int, ...]:
+        return (0,)
 
     def __init__(self, log_factor: ArrayLike, *, validate_args: bool = False):
         batch_shape = jnp.shape(log_factor)

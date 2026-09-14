@@ -37,6 +37,16 @@ class GaussianCopula(Distribution):
 
     pytree_data_fields = ("marginal_dist", "base_dist")
 
+    @property
+    def batch_shape(self):
+        return lax.broadcast_shapes(
+            self.marginal_dist.batch_shape[:-1], self.base_dist.batch_shape
+        )
+
+    @property
+    def event_shape(self):
+        return self.base_dist.event_shape
+
     def __init__(
         self,
         marginal_dist: Distribution,

@@ -602,6 +602,10 @@ class ProjectedNormal(Distribution):
     reparametrized_params = ["concentration"]
     support = constraints.sphere
 
+    @property
+    def event_shape(self):
+        return jnp.shape(self.concentration)[-1:]
+
     def __init__(
         self, concentration: ArrayLike, *, validate_args: Optional[bool] = None
     ):

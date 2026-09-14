@@ -5,9 +5,6 @@ import copy
 from functools import singledispatch
 from typing import Any, Union
 
-import jax
-import jax.numpy as jnp
-
 from numpyro.distributions import constraints
 from numpyro.distributions.conjugate import (
     BetaBinomial,
@@ -50,10 +47,6 @@ from numpyro.distributions.discrete import (
 )
 from numpyro.distributions.distribution import (
     Distribution,
-    ExpandedDistribution,
-    Independent,
-    MaskedDistribution,
-    Unit,
 )
 from numpyro.distributions.transforms import (
     AffineTransform,
@@ -528,87 +521,9 @@ def _vmap_over_half_normal(dist: HalfNormal, scale=None):
 
 @singledispatch
 def promote_batch_shape(d: Distribution):
-    raise NotImplementedError
+    """Return a shallow copy of a distribution with its current batch shape.
 
-
-@promote_batch_shape.register
-def _default_promote_batch_shape(d: Distribution):
-    attr_batch_shapes = [d.batch_shape]
-    for attr_name, constraint in d.arg_constraints.items():
-        try:
-            attr_event_dim = constraint.event_dim
-        except NotImplementedError:
-            continue
-        attr = getattr(d, attr_name)
-        attr_batch_ndim = max(0, jnp.ndim(attr) - attr_event_dim)
-        attr_batch_shapes.append(jnp.shape(attr)[:attr_batch_ndim])
-    resolved_batch_shape = jnp.broadcast_shapes(*attr_batch_shapes)
-    new_self = copy.copy(d)
-    new_self._batch_shape = resolved_batch_shape
-    return new_self
-
-
-@promote_batch_shape.register
-def _promote_batch_shape_expanded(d: ExpandedDistribution):
-    orig_delta_batch_shape = d.batch_shape[
-        : len(d.batch_shape) - len(d.base_dist.batch_shape)
-    ]
-
-    # shallow copies are enough here: the only in-place updates below are to the
-    # `_batch_shape` attributes of these two fresh copies, not to shared data
-    new_self = copy.copy(d)
-    new_self.base_dist = copy.copy(d.base_dist)
-
-    # new dimensions coming from a vmap or numpyro scan/enum operation
-    promoted_base_dist = promote_batch_shape(new_self.base_dist)
-    new_shapes_elems = promoted_base_dist.batch_shape[
-        : len(promoted_base_dist.batch_shape) - len(d.base_dist.batch_shape)
-    ]
-
-    # The new dimensions are appended in front of the previous ExpandedDistribution
-    # batch dimensions. However, these batch dimensions are now present in
-    # the base distribution. Thus the dimensions present in the original
-    # ExpandedDistribution batch_shape, but not in the original base distribution
-    # batch_shape are now intermediate dimensions: to maintain broadcastability,
-    # the attribute of the batch distribution are expanded with such intermediate
-    # dimensions.
-    new_self._batch_shape = (*new_shapes_elems, *d.batch_shape)
-
-    new_self.base_dist._batch_shape = (
-        *new_shapes_elems,
-        *tuple(1 for _ in orig_delta_batch_shape),
-        *d.base_dist.batch_shape,
-    )
-    new_axes_locs = range(
-        len(new_shapes_elems),
-        len(new_shapes_elems) + len(orig_delta_batch_shape),
-    )
-    new_base_dist = jax.tree.map(
-        lambda x: jnp.expand_dims(x, axis=new_axes_locs), new_self.base_dist
-    )
-
-    new_self.base_dist = new_base_dist
-    return new_self
-
-
-@promote_batch_shape.register
-def _promote_batch_shape_masked(d: MaskedDistribution):
-    new_self = copy.copy(d)
-    new_base_dist = promote_batch_shape(d.base_dist)
-    new_self._batch_shape = new_base_dist.batch_shape
-    new_self.base_dist = new_base_dist
-    return new_self
-
-
-@promote_batch_shape.register
-def _promote_batch_shape_independent(d: Independent):
-    new_self = copy.copy(d)
-    new_base_dist = promote_batch_shape(d.base_dist)
-    new_self._batch_shape = new_base_dist.batch_shape[: -d.event_dim]
-    new_self.base_dist = new_base_dist
-    return new_self
-
-
-@promote_batch_shape.register
-def _promote_batch_shape_unit(d: Unit):
-    return d
+    Distribution shapes are now derived on access, including after vmap and
+    scan. This compatibility helper no longer needs to repair shape caches.
+    """
+    return copy.copy(d)

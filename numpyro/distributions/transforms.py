@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import copy
 import math
 from typing import Generic, Optional, Sequence, Tuple, Union, cast
 import warnings
@@ -31,6 +32,7 @@ from numpyro.distributions.util import (
     add_diag,
     array_equiv,
     matrix_to_tril_vec,
+    promote_shapes,
     signed_stick_breaking_tril,
     sum_rightmost,
     vec_to_tril_matrix,
@@ -125,6 +127,15 @@ class Transform(Generic[NumLikeT]):
         """
         return shape
 
+    def _with_shape(self, shape: tuple[int, ...]) -> "Transform":
+        """Align broadcastable parameter ranks with an input shape, if needed.
+
+        This is called when constructing a TransformedDistribution, never when
+        reconstructing a PyTree. Parameter-free and custom transforms preserve
+        their existing representation by default.
+        """
+        return self
+
     def inverse_shape(self, shape: tuple[int, ...]) -> tuple[int, ...]:
         """
         Infers the shapes of the inverse computation, given the output shape.
@@ -183,6 +194,9 @@ class _InverseTransform(Transform[NumLike]):
     def __init__(self, transform: Transform):
         super().__init__()
         self._inv = transform
+
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        return self._inv._with_shape(self.inverse_shape(shape)).inv
 
     @property
     def domain(self) -> Constraint:
@@ -252,6 +266,15 @@ class AffineTransform(Transform[NumLike]):
         self.loc = loc
         self.scale = scale
         self._domain = domain
+
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        result = copy.copy(self)
+        result._inv = None
+        result.loc, result.scale = promote_shapes(self.loc, self.scale, shape=shape)
+        result._domain = jax.tree.map(
+            lambda x: promote_shapes(x, shape=shape)[0], self.domain
+        )
+        return result
 
     @property
     def domain(self) -> Constraint:
@@ -345,6 +368,17 @@ def _get_compose_transform_output_event_dim(parts):
 
 
 class ComposeTransform(Transform[NumLike]):
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        parts = []
+        for part in self.parts:
+            part = part._with_shape(shape)
+            parts.append(part)
+            shape = part.forward_shape(shape)
+        result = copy.copy(self)
+        result._inv = None
+        result.parts = parts
+        return result
+
     def __init__(self, parts: Sequence[Transform]) -> None:
         self.parts = parts
 
@@ -487,6 +521,17 @@ class CatTransform(Transform[NonScalarArray]):
         )
         self.lengths = tuple(lengths)
         self.dim = dim
+
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        parts = []
+        for part, length in zip(self.transforms, self.lengths):
+            part_shape = list(shape)
+            part_shape[self.dim] = length
+            parts.append(part._with_shape(tuple(part_shape)))
+        result = copy.copy(self)
+        result._inv = None
+        result.transforms = tuple(parts)
+        return result
 
     @property
     def length(self) -> int:
@@ -769,6 +814,14 @@ class ExpTransform(Transform[NumLike]):
     def __init__(self, domain: Constraint = constraints.real):
         self._domain = domain
 
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        result = copy.copy(self)
+        result._inv = None
+        result._domain = jax.tree.map(
+            lambda x: promote_shapes(x, shape=shape)[0], self.domain
+        )
+        return result
+
     @property
     def domain(self) -> Constraint:
         return self._domain
@@ -841,6 +894,12 @@ class IndependentTransform(Transform[NumLike]):
         self.base_transform = base_transform
         self.reinterpreted_batch_ndims = reinterpreted_batch_ndims
         super().__init__()
+
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        result = copy.copy(self)
+        result._inv = None
+        result.base_transform = self.base_transform._with_shape(shape)
+        return result
 
     @property
     def domain(self) -> Constraint:
@@ -972,6 +1031,13 @@ class LowerCholeskyAffine(Transform[NonScalarArray]):
 
     domain = constraints.real_vector
     codomain = constraints.real_vector
+
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        result = copy.copy(self)
+        result._inv = None
+        result.loc = promote_shapes(self.loc, shape=shape)[0]
+        result.scale_tril = promote_shapes(self.scale_tril, shape=shape + shape[-1:])[0]
+        return result
 
     def __init__(self, loc: NonScalarArray, scale_tril: NonScalarArray):
         if jnp.ndim(scale_tril) < 2:
@@ -1194,6 +1260,12 @@ class PowerTransform(Transform[NumLike]):
     def __init__(self, exponent: NumLike) -> None:
         self.exponent = exponent
 
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        result = copy.copy(self)
+        result._inv = None
+        result.exponent = promote_shapes(self.exponent, shape=shape)[0]
+        return result
+
     def __call__(self, x: NumLike) -> NumLike:
         return jnp.power(x, self.exponent)
 
@@ -1271,6 +1343,12 @@ class SimplexToOrderedTransform(Transform[NonScalarArray]):
 
     def __init__(self, anchor_point: ArrayLike = 0.0) -> None:
         self.anchor_point = anchor_point
+
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        result = copy.copy(self)
+        result._inv = None
+        result.anchor_point = promote_shapes(self.anchor_point, shape=shape[:-1])[0]
+        return result
 
     def __call__(self, x: NonScalarArray) -> NonScalarArray:
         s = jnp.cumsum(x[..., :-1], axis=-1)
@@ -1787,6 +1865,17 @@ class RecursiveLinearTransform(Transform[NonScalarArray]):
 
     domain = constraints.real_matrix
     codomain = constraints.real_matrix
+
+    def _with_shape(self, shape: tuple[int, ...]) -> Transform:
+        result = copy.copy(self)
+        result._inv = None
+        result.initial_value = promote_shapes(
+            self.initial_value, shape=shape[:-2] + shape[-1:]
+        )[0]
+        result.transition_matrix = promote_shapes(
+            self.transition_matrix, shape=shape[:-2] + shape[-1:] * 2
+        )[0]
+        return result
 
     def __init__(
         self,
